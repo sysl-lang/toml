@@ -1,5 +1,6 @@
 module sh.sysl.toml
 
+import sh.sysl.parsing.Span
 import sysl.buf.{Buf, buf}
 
 // Turning what the grammar read into the value a caller gets, and the bookkeeping that makes TOML's
@@ -45,15 +46,26 @@ impl Eq for Step
             Index(b) -> a == b
             _ -> false
 
-/** A place in the document and, where there is one, what was written there.
+/** A path the document wrote, what it put there, and where.
  *
- * **`None` is a table that must exist rather than a missing value**, which is the distinction that
- * lets `[a]` with nothing under it come out as an empty table instead of vanishing. A header seeds
- * one of these; a key writes one with `Some`.
+ * `key` is the last step's name as the source has it. For an element of an array of tables, whose last
+ * step is a position, it is the name of the array.
  */
-private[toml] struct Node
+private[toml] struct Place
     path: Buf[Step]
-    value: Option[Value]
+    key: Span
+    put: Put
+
+/** What was put at a path.
+ *
+ * **`Opens` is a table or an array of tables that must exist, with nothing said about what is in
+ * it**, which is what lets `[a]` with nothing under it come out as an empty table instead of
+ * vanishing. Its span is where it was opened. Every step of every path has a place of its own before
+ * anything deeper does, so a table that is only implied is found here too.
+ */
+private[toml] enum Put
+    Opens(span: Span)
+    Holds(node: Node)
 
 /** What a path has already been claimed as, which is the only thing TOML's structure rules are
  * about.
@@ -120,20 +132,20 @@ private[toml] prefix(p: Buf[Step], n: usize) -> Buf[Step]
  * The top level is a table whatever the document holds, which is why this takes the list and not a
  * root node: an empty file is an empty table and there is no path to hang it from.
  */
-private[toml] assemble(nodes: []const Node) -> Value = group(nodes, 0)
+private[toml] assemble(places: []const Place, span: Span) -> Node = group(places, 0, span)
 
-// One level of the tree, from every node whose path is at least `depth` long.
+// One level of the tree, from every place whose path is longer than `depth`.
 //
 // **Order is first appearance, which is what makes a document render back the way it was written.**
 // The specification says nothing about the order of a table's keys, so this is a decision -- and it
 // is the same one `sysl-lang/json` made, for the same reason: a format that is read in order to be
 // written back has to keep the order, and nothing else can.
-private group(nodes: []const Node, depth: usize) -> Value
+private group(places: []const Place, depth: usize, span: Span) -> Node
     var order: Buf[Step] = buf()
     var indexed = false
 
-    for i in 0..<nodes.len
-        val n = nodes[i]
+    for i in 0..<places.len
+        val n = places[i]
 
         if n.path.len() > depth then
             val s = n.path[depth]
@@ -141,47 +153,44 @@ private group(nodes: []const Node, depth: usize) -> Value
             if s.is_index() then indexed = true
             if !seen(order, s) then order.push(s)
 
-    if indexed then
-        var items: Buf[Value] = buf()
-
-        for i in 0..<order.len() do items.push(child(nodes, depth, order[i]))
-
-        return Arr(items)
-
-    var entries: Buf[Entry] = buf()
+    var fields: Buf[Field] = buf()
+    var items: Buf[Node] = buf()
 
     for i in 0..<order.len()
-        val s = order[i]
+        val mine = under(places, depth, order[i])
+        val at = definition(mine, depth + 1)
+        val node = at.put match
+            Holds(n) -> n
+            Opens(where) -> group(mine.view(), depth + 1, where)
 
-        s match
-            Key(name) -> entries.push(Entry(name, child(nodes, depth, s)))
-            Index(_) -> ()
+        order[i] match
+            Key(name) -> fields.push(Field(name, at.key, node))
+            Index(_) -> items.push(node)
 
-    Table(entries)
+    if indexed then array_node(items, span) else table_node(fields, span)
 end group
 
-// What sits under one step: the value written there, or the table its children make up.
-private child(nodes: []const Node, depth: usize, s: Step) -> Value
-    var mine: Buf[Node] = buf()
+// The places at or below one step.
+private under(places: []const Place, depth: usize, s: Step) -> Buf[Place]
+    var mine: Buf[Place] = buf()
 
-    for i in 0..<nodes.len
-        val n = nodes[i]
+    for i in 0..<places.len
+        if places[i].path.len() > depth && places[i].path[depth] == s then mine.push(places[i])
 
-        if n.path.len() > depth && n.path[depth] == s then mine.push(n)
+    mine
 
-    // A node whose path stops here carries the answer, unless it is the `None` seed a header
-    // leaves -- in which case the children are the answer and an empty table is what remains if
-    // there are none.
-    for i in 0..<mine.len()
-        val n = mine[i]
+// The place that defines the path every one of these shares, which is `len` steps long. It is the last
+// one whose path stops there: a table a deeper header implied may be defined by a header of its own
+// afterwards, and no path is written twice in any other way.
+private definition(mine: Buf[Place], len: usize) -> Place
+    var i = mine.len()
 
-        if n.path.len() == depth + 1 then
-            n.value match
-                Some(v) -> return v
-                None -> ()
+    while i > 0
+        i -= 1
 
-    group(mine.view(), depth + 1)
-end child
+        if mine[i].path.len() == len then return mine[i]
+
+    panic("a path was written with no place for one of the steps above it")
 
 private seen(order: Buf[Step], s: Step) -> bool
     for i in 0..<order.len()

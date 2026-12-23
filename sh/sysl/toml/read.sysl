@@ -40,7 +40,10 @@ const max_depth: usize = 128
  *
  * **What comes back is always a table**, because a TOML document is one -- an empty file included.
  */
-parse(src: Source) -> Result[Value, Diagnostic]
+parse(src: Source) -> Result[Value, Diagnostic] = Ok(read_document(src)?.value)
+
+// The one reader behind `parse` and `parse_located`, so that the two cannot disagree about a document.
+private[toml] read_document(src: Source) -> Result[Node, Diagnostic]
     var p = Parser(src, scan(src), sets(), buf(), buf(), buf(), buf(), 0)
 
     // A byte-order mark is not part of the document. It is not part of the grammar either -- TOML
@@ -48,14 +51,16 @@ parse(src: Source) -> Result[Value, Diagnostic]
     // so a reader that refuses it refuses files nobody thinks are wrong.
     p.s.accept_seq([0xefu8, 0xbbu8, 0xbfu8])
 
+    val start = p.s.offset
+
     document(&p)?
-    Ok(assemble(p.nodes.view()))
-end parse
+    Ok(assemble(p.places.view(), Span(start, src.bytes.len)))
+end read_document
 
 /** The reader's state.
  *
  * `here` is the table every bare key is written into -- the last `[header]`, or the empty path
- * before there has been one. `nodes` is the flat list `tree.sysl` assembles from; `known` and
+ * before there has been one. `places` is the flat list `tree.sysl` assembles from; `known` and
  * `counts` are what the structure rules are asked.
  */
 private[toml] struct Parser
@@ -64,7 +69,7 @@ private[toml] struct Parser
 
     private[toml] sets: Sets
 
-    nodes: Buf[Node]
+    places: Buf[Place]
     known: Buf[Known]
     counts: Buf[Count]
     here: Buf[Step]
@@ -201,11 +206,15 @@ private header(p: *Parser) -> Result[unit, Diagnostic]
         return Err(expected(span, "a second `]`", found_at(p.src, span))
             .with_label("an array of tables opened here"))
 
-    if array then open_array_table(p, parts, open) else open_table(p, parts, open)
+    val span = Span(open, p.s.offset)
+
+    if array then open_array_table(p, parts, span) else open_table(p, parts, span)
 end header
 
 // `[a.b.c]`: every step but the last comes into being implicitly, and the last is defined.
-private open_table(p: *Parser, parts: Buf[string], open: usize) -> Result[unit, Diagnostic]
+private open_table(p: *Parser, parts: Buf[Part], span: Span) -> Result[unit, Diagnostic]
+    val open = span.start
+    val last = parts[parts.len() - 1]
     var path: Buf[Step] = buf()
 
     // Every step but the last is walked *into*; the last is what this header defines, so it must
@@ -213,7 +222,7 @@ private open_table(p: *Parser, parts: Buf[string], open: usize) -> Result[unit, 
     for i in 0..<(parts.len() - 1)
         path = walk_into(p, path, parts[i], open)?
 
-    path = extended(path, Key(parts[parts.len() - 1]))
+    path = extended(path, Key(last.name))
 
     claim_of(p, path) match
         None -> ()
@@ -227,19 +236,21 @@ private open_table(p: *Parser, parts: Buf[string], open: usize) -> Result[unit, 
             ArrayTables -> return Err(redefined(p, path, open, "an array of tables"))
 
     set_claim(p, path, Header)
-    p.nodes.push(Node(path, None))
+    p.places.push(Place(path, last.span, Opens(span)))
     p.here = path
     Ok(())
 end open_table
 
 // `[[a.b]]`: the last step names an array, and this header appends an element to it.
-private open_array_table(p: *Parser, parts: Buf[string], open: usize) -> Result[unit, Diagnostic]
+private open_array_table(p: *Parser, parts: Buf[Part], span: Span) -> Result[unit, Diagnostic]
+    val open = span.start
+    val last = parts[parts.len() - 1]
     var path: Buf[Step] = buf()
 
     for i in 0..<(parts.len() - 1)
         path = walk_into(p, path, parts[i], open)?
 
-    path = extended(path, Key(parts[parts.len() - 1]))
+    path = extended(path, Key(last.name))
 
     claim_of(p, path) match
         None -> ()
@@ -258,10 +269,14 @@ private open_array_table(p: *Parser, parts: Buf[string], open: usize) -> Result[
     set_claim(p, path, ArrayTables)
 
     val n = bump_count(p, path)
+
+    // The first header of an array is where the array itself was opened.
+    if n == 0 then p.places.push(Place(path, last.span, Opens(span)))
+
     val element = extended(path, Index(n))
 
     set_claim(p, element, Header)
-    p.nodes.push(Node(element, None))
+    p.places.push(Place(element, last.span, Opens(span)))
     p.here = element
     Ok(())
 end open_array_table
@@ -272,12 +287,13 @@ end open_array_table
 // **An array of tables is walked into at its LAST element**, which is what makes `[fruit.variety]`
 // after two `[[fruit]]` headers mean the second fruit's variety. The specification states it as a
 // rule about the most recently defined table, and this is where that is spent.
-private walk_into(p: *Parser, path: Buf[Step], name: string, open: usize) -> Result[Buf[Step], Diagnostic]
-    val next = extended(path, Key(name))
+private walk_into(p: *Parser, path: Buf[Step], part: Part, open: usize) -> Result[Buf[Step], Diagnostic]
+    val next = extended(path, Key(part.name))
 
     claim_of(p, next) match
         None ->
             set_claim(p, next, Implicit)
+            p.places.push(Place(next, part.span, Opens(part.span)))
             Ok(next)
         Some(c) -> c match
             ArrayTables -> Ok(extended(next, Index(last_index(p, next))))
@@ -311,10 +327,12 @@ private keyval(p: *Parser) -> Result[unit, Diagnostic]
     // reaching through a header's table, or a table already written out, is what the specification
     // refuses.
     for i in 0..<(parts.len() - 1)
-        val next = extended(path, Key(parts[i]))
+        val next = extended(path, Key(parts[i].name))
 
         claim_of(p, next) match
-            None -> set_claim(p, next, Dotted)
+            None ->
+                set_claim(p, next, Dotted)
+                p.places.push(Place(next, parts[i].span, Opens(parts[i].span)))
             Some(c) -> c match
                 Dotted -> ()
                 Leaf -> return Err(redefined(p, next, at, "a key with a value"))
@@ -325,15 +343,16 @@ private keyval(p: *Parser) -> Result[unit, Diagnostic]
 
         path = next
 
-    val leaf = extended(path, Key(parts[parts.len() - 1]))
+    val last = parts[parts.len() - 1]
+    val leaf = extended(path, Key(last.name))
 
     claim_of(p, leaf) match
         None -> ()
         Some(_) -> return Err(redefined(p, leaf, at, "something already written"))
 
     set_claim(p, leaf, Leaf)
-    freeze(p, leaf, v)
-    p.nodes.push(Node(leaf, Some(v)))
+    freeze(p, leaf, v.value)
+    p.places.push(Place(leaf, last.span, Holds(v)))
     Ok(())
 end keyval
 
@@ -351,11 +370,16 @@ private freeze(p: *Parser, at: Buf[Step], v: Value)
                 freeze(p, extended(at, Index(i)), xs[i])
         _ -> ()
 
-/** A dotted key: one or more simple keys separated by dots, with blanks allowed around each dot. */
-private[toml] dotted_key(p: *Parser) -> Result[Buf[string], Diagnostic]
-    var parts: Buf[string] = buf()
+/** One part of a dotted key: the name it decodes to, and its text in the source, quotes included. */
+private[toml] struct Part
+    name: string
+    span: Span
 
-    parts.push(simple_key(p)?)
+/** A dotted key: one or more simple keys separated by dots, with blanks allowed around each dot. */
+private[toml] dotted_key(p: *Parser) -> Result[Buf[Part], Diagnostic]
+    var parts: Buf[Part] = buf()
+
+    parts.push(key_part(p)?)
 
     loop
         blanks(p)
@@ -363,10 +387,16 @@ private[toml] dotted_key(p: *Parser) -> Result[Buf[string], Diagnostic]
         if !p.s.accept(u8('.')) then break
 
         blanks(p)
-        parts.push(simple_key(p)?)
+        parts.push(key_part(p)?)
 
     Ok(parts)
 end dotted_key
+
+private key_part(p: *Parser) -> Result[Part, Diagnostic]
+    val m = p.s.mark()
+    val name = simple_key(p)?
+
+    Ok(Part(name, p.s.span_from(m)))
 
 // A bare key, or a quoted one. A quoted key is read exactly as the string of the same shape is --
 // the specification says so outright -- so `"a\tb"` is a key with a tab in it.

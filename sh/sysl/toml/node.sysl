@@ -1,0 +1,106 @@
+module sh.sysl.toml
+
+import sh.sysl.parsing.{Diagnostic, Source, Span}
+import sysl.buf.{Buf, buf}
+
+// A document with its positions: the same tree `parse` gives, and beside every value and every key
+// the span of source it was written in.
+//
+// **The positions are a tree of their own rather than a field on `Entry` or on `Value`.** A `Value` is
+// also what a program builds for itself, and one of those was never written anywhere, so a span in it
+// would have to be invented. An `Entry` could not say where an array's element is, nor where the
+// document is. And a `match` on a `Value` names what a document said, which is all most callers ask.
+//
+// **`value` is there whole at every level**, so a part of a located document is handed to code that
+// knows nothing of positions as `n.value`, with nothing to convert.
+
+/** A value and where it was written.
+ *
+ *     val doc = parse_located(src)?
+ *
+ *     doc.get("title") match
+ *         Some(n) -> n.value match
+ *             Str(s) -> ...
+ *             _ -> println(error(n.span, "'title' must be a string").render(src))
+ *         None -> println(error(doc.span, "there is no 'title'").render(src))
+ *
+ * **What `span` covers is the text that made the value:**
+ *
+ * - a scalar is its own text, delimiters and sign included, and no blank or comment beside it;
+ * - an array or an inline table runs from its opening bracket to its closing one;
+ * - a table a header defines is that header, brackets included, since its entries may be anywhere
+ *   below it and what a message about the table points at is where it was opened;
+ * - an element of an array of tables is its own `[[header]]`, and the array is the first of them;
+ * - a table nothing defined -- `a` in `[a.b]` or in `a.b = 1` -- is the key part that first named it,
+ *   until a `[a]` further down defines it and is its span instead;
+ * - the document is all of its text, after a byte-order mark if it has one.
+ */
+struct Node
+    value: Value
+    span: Span
+
+    /** A table's entries, one for each of `value`'s and in the same order. Empty for every other
+     * shape.
+     */
+    fields: Buf[Field]
+
+    /** An array's elements, one for each of `value`'s and in the same order. Empty for every other
+     * shape.
+     */
+    items: Buf[Node]
+
+    /** What was written under `key`, or `None` where this is not a table or has no such key. The key
+     * is the decoded one, as it is for `Value.get`.
+     */
+    get(self, key: string) -> Option[Node] = self.field(key) match
+        Some(f) -> Some(f.node)
+        None -> None
+
+    /** The entry under `key`, for a caller who wants to point at the key and not at its value. */
+    field(self, key: string) -> Option[Field]
+        for i in 0..<self.fields.len()
+            if self.fields[i].key == key then return Some(self.fields[i])
+
+        None
+
+    /** The element at `i`, or `None` where this is not an array or is not that long. */
+    at(self, i: usize) -> Option[Node] = if i < self.items.len() then Some(self.items[i]) else None
+end Node
+
+/** One entry of a located table: `Entry`, with where its key was written.
+ *
+ * `key_span` is the key's own text, quotes included, and of a dotted key or a header it is the one
+ * part that is this key: `b` in `a.b = 1` and in `[a.b]`. Where a document names a table more than
+ * once it is the key at the place `node.span` describes.
+ */
+struct Field
+    key: string
+    key_span: Span
+    node: Node
+
+/** A document read into a value with the position of every part of it, or the first thing wrong with
+ * it.
+ *
+ * It accepts what `parse` accepts, refuses what it refuses with the same diagnostic, and the root's
+ * `value` is what `parse` answers. The spans are into `src`, which is what a `Diagnostic` made from
+ * one renders against.
+ */
+parse_located(src: Source) -> Result[Node, Diagnostic] = read_document(src)
+
+// The three ways a node is made. Each builds `value` out of the parts it is given, which is what keeps
+// `fields` and `items` in step with it.
+private[toml] scalar_node(v: Value, span: Span) -> Node = Node(v, span, buf(), buf())
+
+private[toml] array_node(items: Buf[Node], span: Span) -> Node
+    var values: Buf[Value] = buf()
+
+    for i in 0..<items.len() do values.push(items[i].value)
+
+    Node(Arr(values), span, buf(), items)
+
+private[toml] table_node(fields: Buf[Field], span: Span) -> Node
+    var entries: Buf[Entry] = buf()
+
+    for i in 0..<fields.len() do entries.push(Entry(fields[i].key, fields[i].node.value))
+
+    Node(Table(entries), span, fields, buf())

@@ -9,13 +9,13 @@ import sh.sysl.parsing.source_of
 val src = source_of("config.toml", text)
 
 parse(src) match
-    Ok(v) -> print(v.get("server").unwrap().get("port").unwrap().as_int().unwrap())
-    Err(d) -> print(d.render(src))
+    Ok(v) -> println(v.get("server").unwrap().get("port").unwrap().as_int().unwrap())
+    Err(d) -> println(d.render(src))
 ```
 
 ```
 dependencies {
-  toml { git = "github.com/sysl-lang/toml", version = "0.1.6" }
+  toml { git = "github.com/sysl-lang/toml", version = "0.2.0" }
 }
 ```
 
@@ -50,6 +50,67 @@ enum Value
 Entries keep the order they were written in, so `get` is a linear scan. That is the right trade for
 the sizes TOML is used at — it is a configuration format, and nobody writes a thousand keys into one
 table.
+
+## Where a value was written
+
+`parse_located` reads the same documents and keeps the position of every part, so a program can say
+which line is wrong:
+
+```sysl
+import sh.sysl.parsing.{error, source_of}
+import sh.sysl.toml.{Str, parse_located}
+
+val src = source_of("site.toml", "# site\ntitle = 3\n")
+
+parse_located(src) match
+    Ok(doc) -> doc.get("title") match
+        Some(title) -> title.value match
+            Str(s) -> println(s)
+            _ -> println(error(title.span, "'title' must be a string").render(src))
+        None -> println(error(doc.span, "there is no 'title'").render(src))
+    Err(d) -> println(d.render(src))
+```
+
+```
+error: 'title' must be a string
+ --> site.toml:2:9
+  |
+2 | title = 3
+  |         ^
+```
+
+It answers a `Node`, which is a `Value` with its `Span` and, for a table or an array, the nodes inside:
+
+```sysl
+struct Node
+    value: Value
+    span: Span
+    fields: Buf[Field]
+    items: Buf[Node]
+
+struct Field
+    key: string
+    key_span: Span
+    node: Node
+```
+
+`get(key)` and `at(i)` answer nodes the way `Value`'s answer values, and `field(key)` answers the
+`Field`, for pointing at the key rather than at its value. `value` is whole at every level, so any part
+of a located document can be passed to code that takes a plain `Value`. `fields` is empty for anything
+but a table, and `items` for anything but an array.
+
+| what | its span |
+|---|---|
+| a scalar | its own text, delimiters included |
+| an array or an inline table | from its opening bracket to its closing one |
+| a key | its own text, quotes included; one part of a dotted key or a header |
+| a table a header defines | the header, `[a.b]` |
+| an element of an array of tables | its own `[[header]]`; the array's span is the first of them |
+| a table that is only named, `a` in `[a.b]` or `a.b = 1` | the key part that first named it |
+| the document | all of its text |
+
+Spans are byte offsets into the `Source`. `Value` and `Entry` carry no positions, because a program also
+builds those itself and such a value was never written anywhere.
 
 ## The dates are `sysl.time`'s, and there are four of them
 

@@ -1,0 +1,293 @@
+module sh.sysl.toml
+@tests
+
+import sh.sysl.parsing.{Source, Span, error, source_of}
+import sysl.buf.{Buf, buf}
+import sysl.text.{Search, from_utf8_lossy, str_builder}
+
+// A located document and the source its spans are into, so that a test can say what a span covers by
+// the text in it rather than by counting bytes.
+private struct Doc
+    src: Source
+    root: Node
+
+    text(self, s: Span) -> string = from_utf8_lossy(self.src.text(s))
+
+    // The node at a path of names separated by `/`, a step made of digits being an element.
+    node(self, where: string) -> Node
+        var n = self.root
+
+        for step in where.split("/")
+            val next = if n.value.is_array() then n.at(usize(step.bytes[0] - u8('0'))) else n.get(step)
+
+            n = next.expect(s"`$where` in the document")
+
+        n
+    end node
+
+    // The source text of a value, and of the key an entry of `table` was written under.
+    at(self, where: string) -> string = self.text(self.node(where).span)
+
+    key(self, table: Node, name: string) -> string = self.text(table.field(name).unwrap().key_span)
+end Doc
+
+private located(text: string) -> Doc
+    val src = source_of("t.toml", text)
+
+    parse_located(src) match
+        Ok(n) -> Doc(src, n)
+        Err(d) -> panic(s"expected a document, got: ${d.message}")
+
+// A value written out in full, so that two trees are compared by what is in them and in what order.
+private shown(v: Value) -> string = v match
+    Str(s) -> s"str($s)"
+    Int(n) -> s"int($n)"
+    Float(x) -> s"float($x)"
+    Bool(b) -> s"bool($b)"
+    OffsetDateTime(dt, o) -> s"odt(${dt.date} ${dt.time} ${o.minutes})"
+    DateTime(dt) -> s"dt(${dt.date} ${dt.time})"
+    Date(d) -> s"date($d)"
+    Time(t) -> s"time($t)"
+    Arr(xs) ->
+        var b = str_builder()
+
+        for x in xs do b.push(s"${shown(x)},")
+
+        s"[${b.finish()}]"
+    Table(es) ->
+        var b = str_builder()
+
+        for e in es do b.push(s"${e.key}=${shown(e.value)},")
+
+        s"{${b.finish()}}"
+
+// Every node's `fields` and `items` say the same as its `value`, all the way down, and every span is
+// inside the source.
+private in_step(d: Doc, n: Node)
+    assert(n.span.start <= n.span.end && n.span.end <= d.src.bytes.len)
+
+    val entries = n.value.as_table().unwrap_or(buf())
+    val elements = n.value.as_array().unwrap_or(buf())
+
+    assert_eq(n.fields.len(), entries.len())
+    assert_eq(n.items.len(), elements.len())
+
+    for i in 0..<entries.len()
+        val f = n.fields[i]
+
+        assert_eq(f.key, entries[i].key)
+        assert(!f.key_span.is_empty())
+        assert_eq(shown(f.node.value), shown(entries[i].value))
+        in_step(d, f.node)
+
+    for i in 0..<elements.len()
+        assert_eq(shown(n.items[i].value), shown(elements[i]))
+        in_step(d, n.items[i])
+end in_step
+
+private const everything = """
+top = 1
+a.b.c = [1, { x = [true, "é"], y.z = 2, y.w = 3 }, []]
+a.b.d = {}
+
+[server]
+host = 'h'
+limits.cpu = 1.5
+
+[server.tls.cert]
+on = 1979-05-27
+
+[server.tls]
+at = 07:32:00
+
+[[fruit]]
+name = "apple"
+
+[fruit.physical]
+color = "red"
+
+[[fruit.variety]]
+name = "gala"
+
+[[fruit.variety]]
+name = "fuji"
+
+[[fruit]]
+"""
+
+@test("a value of the wrong kind is reported with its line quoted and the value underlined")
+wrong_kind_is_quoted()
+    val d = located("# site\ntitle = 3\n")
+    val title = d.root.get("title").unwrap()
+
+    assert_eq(title.value.as_int().unwrap(), 3)
+    assert_eq(error(title.span, "'title' must be a string").render(d.src),
+        "error: 'title' must be a string\n --> t.toml:2:9\n  |\n2 | title = 3\n  |         ^\n")
+
+@test("a scalar's span is its own text, whatever kind it is")
+scalar_spans()
+    val texts = ["\"a \\\" b\"", "'c:\\d'", "\"\"\"\none\ntwo\"\"\"\"", "'''x\n'y'''", "42", "-1_7", "+9", "0xBEEF",
+        "0", "3.5", "-6.02e+23", "inf", "-inf", "nan", "+nan", "true", "false", "1979-05-27",
+        "1979-05-27T07:32:00", "1979-05-27 07:32:00.25", "1979-05-27T07:32:00Z", "1979-05-27T07:32:00-07:00",
+        "07:32:00", "\"é漢\""]
+
+    for t in texts
+        assert_eq(located(s"k = $t").at("k"), t)
+        assert_eq(located(s"y.k = 1\nk =\t$t \t# note\r\nz = 1\n").at("k"), t)
+        assert_eq(located(s"k = [ $t , $t ]\n").at("k/1"), t)
+        assert_eq(located("k = { v = " + t + " }\n").at("k/v"), t)
+
+@test("a key's span is its own text, quotes included")
+key_spans()
+    val d = located("bare-1 = 1\n\"quoted key\" = 2\n'lit' = 3\n\"\\u0061b\" = 4\n\"\" = 5\n")
+
+    assert_eq(d.key(d.root, "bare-1"), "bare-1")
+    assert_eq(d.key(d.root, "quoted key"), "\"quoted key\"")
+    assert_eq(d.key(d.root, "lit"), "'lit'")
+    assert_eq(d.key(d.root, "ab"), "\"\\u0061b\"")
+    assert_eq(d.key(d.root, ""), "\"\"")
+
+@test("each part of a dotted key has its own span, and the tables it makes are where they were first named")
+dotted_spans()
+    val d = located("a . \"b\".c = 1\na.b.d = 2\n")
+    val a = d.root.field("a").unwrap()
+    val b = a.node.field("b").unwrap()
+
+    assert_eq(d.text(a.key_span), "a")
+    assert_eq(a.key_span.start, 0usize)
+    assert_eq(a.node.span, a.key_span)
+    assert_eq(d.text(b.key_span), "\"b\"")
+    assert_eq(b.node.span, b.key_span)
+    assert_eq(d.key(b.node, "c"), "c")
+    assert_eq(d.key(b.node, "d"), "d")
+    assert_eq(d.src.locate(b.node.field("d").unwrap().key_span.start).line, 2)
+    assert_eq(d.at("a/b/d"), "2")
+
+@test("a table a header defines is that header, and its key is the last name in it")
+header_spans()
+    val d = located("x = 1\n[ a . 'b' ] # note\nk = 2\n[empty]\n")
+    val a = d.root.get("a").unwrap()
+
+    assert_eq(d.at("a/b"), "[ a . 'b' ]")
+    assert_eq(d.key(a, "b"), "'b'")
+    assert_eq(d.at("a/b/k"), "2")
+    assert_eq(d.at("empty"), "[empty]")
+    assert_eq(d.key(d.root, "empty"), "empty")
+
+    // Nothing defines `a`, so it is the name that brought it into being.
+    assert_eq(d.at("a"), "a")
+    assert_eq(d.key(d.root, "a"), "a")
+
+@test("a header that defines a table an earlier one implied is where that table is")
+implied_then_defined()
+    val d = located("[a.b]\nx = 1\n[a]\ny = 2\n")
+    val a = d.root.field("a").unwrap()
+
+    assert_eq(d.text(a.node.span), "[a]")
+    assert_eq(d.src.locate(a.node.span.start).line, 3)
+    assert_eq(d.src.locate(a.key_span.start).line, 3)
+    assert_eq(d.at("a/b"), "[a.b]")
+
+    // The other way round, the deeper header does not move it.
+    val e = located("[a]\ny = 2\n[a.b]\nx = 1\n")
+
+    assert_eq(e.at("a"), "[a]")
+    assert_eq(e.src.locate(e.node("a").span.start).line, 1)
+
+@test("a header may go through a table a dotted key made, which stays where the key named it")
+header_through_dotted()
+    val d = located("[fruit]\napple.color = 1\n[fruit.apple.texture]\nsmooth = true\n")
+
+    assert_eq(d.at("fruit"), "[fruit]")
+    assert_eq(d.at("fruit/apple"), "apple")
+    assert_eq(d.src.locate(d.node("fruit/apple").span.start).line, 2)
+    assert_eq(d.at("fruit/apple/texture"), "[fruit.apple.texture]")
+
+@test("each element of an array of tables is its own header, and the array is the first")
+array_table_spans()
+    val d = located("[[f]]\nn = 1\n[f.p]\nc = 2\n[[f.v]]\nn = 3\n[[ f ]]\nn = 4\n[[f.v]]\n")
+    val f = d.root.field("f").unwrap()
+
+    assert_eq(d.text(f.key_span), "f")
+    assert_eq(f.key_span.start, 2usize)
+    assert_eq(f.node.span, Span(0, 5))
+    assert_eq(d.at("f/0"), "[[f]]")
+    assert_eq(d.at("f/1"), "[[ f ]]")
+    assert_eq(d.at("f/1/n"), "4")
+    assert_eq(d.at("f/0/p"), "[f.p]")
+    assert_eq(d.at("f/0/v/0/n"), "3")
+    assert_eq(d.src.locate(d.node("f/0/v").span.start).line, 5)
+    assert_eq(d.src.locate(d.node("f/1/v/0").span.start).line, 9)
+
+@test("arrays and inline tables run from bracket to bracket, with the same spans inside")
+inline_spans()
+    val list = "[ # open\n  1,\n  [ 2, 3 ],\n  { k = \"v\", d.e = 4, d.\"f\" = [] },\n]"
+    val d = located(s"t = $list # after\n")
+    val table = d.node("t/2")
+
+    assert_eq(d.at("t"), list)
+    assert_eq(d.at("t/0"), "1")
+    assert_eq(d.at("t/1"), "[ 2, 3 ]")
+    assert_eq(d.at("t/1/1"), "3")
+    assert_eq(d.text(table.span), "{ k = \"v\", d.e = 4, d.\"f\" = [] }")
+    assert_eq(d.key(table, "k"), "k")
+    assert_eq(d.at("t/2/k"), "\"v\"")
+    assert_eq(d.at("t/2/d"), "d")
+    assert_eq(d.node("t/2/d").span, table.field("d").unwrap().key_span)
+    assert_eq(table.field("d").unwrap().key_span.start, d.node("t/2/d").field("e").unwrap().key_span.start - 2)
+    assert_eq(d.key(d.node("t/2/d"), "e"), "e")
+    assert_eq(d.key(d.node("t/2/d"), "f"), "\"f\"")
+    assert_eq(d.at("t/2/d/f"), "[]")
+    assert_eq(located("t = { }\n").at("t"), "{ }")
+
+@test("the document's own span is all of its text")
+root_span()
+    assert_eq(located("").root.span, Span(0, 0))
+    assert_eq(located("a = 1\n").root.span, Span(0, 6))
+
+    // A missing key is reported against it, and against an empty document too.
+    val empty = located("")
+
+    assert(error(empty.root.span, "there is no 'title'").render(empty.src).contains("t.toml:1:1"))
+
+@test("spans are in bytes of the source, past a byte-order mark and through CRLF")
+byte_offsets()
+    val d = located("\u{feff}a = \"é\"\r\n[b]\r\nc = 'x'\r\n")
+
+    assert_eq(d.root.span.start, 3usize)
+    assert_eq(d.at("a"), "\"é\"")
+    assert_eq(d.key(d.root, "a"), "a")
+    assert_eq(d.at("b"), "[b]")
+    assert_eq(d.at("b/c"), "'x'")
+
+@test("a located document holds what parse answers, and every node agrees with its value")
+same_document()
+    val d = located(everything)
+
+    assert_eq(shown(d.root.value), shown(parse(d.src).unwrap()))
+    in_step(d, d.root)
+
+    // A part of it is a value like any other.
+    assert_eq(shown(d.node("a/b/c/1").value), "{x=[bool(true),str(é),],y={z=int(2),w=int(3),},}")
+
+@test("a document that does not read is refused by both with one diagnostic")
+same_refusal()
+    for text in ["a = ", "a = 1\na = 2\n", "[a]\n[a]\n", "a = { b = 1, b = 2 }\n", "[[a]\n", "a = [1 2]\n"]
+        val src = source_of("t.toml", text)
+        val plain = parse(src).unwrap_err()
+        val located = parse_located(src).unwrap_err()
+
+        assert_eq(located.render(src), plain.render(src))
+
+@test("asking a node for what it does not have answers None")
+absent()
+    val d = located("a = 1\nb = [1]\n")
+    val a = d.node("a")
+
+    assert(d.root.get("z").is_none())
+    assert(d.root.field("z").is_none())
+    assert(d.root.at(0).is_none())
+    assert(d.node("b").at(1).is_none())
+    assert(d.node("b").get("a").is_none())
+    assert(a.get("a").is_none() && a.at(0).is_none())
+    assert(a.fields.is_empty() && a.items.is_empty())

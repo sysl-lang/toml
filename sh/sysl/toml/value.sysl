@@ -14,8 +14,19 @@ import sysl.time.{Date, Time, DateTime, Offset, date, days_in_month}
 // would wrap. The second refuses a surrogate, which `\uD800` in a basic string is and which a
 // parser that just shifts bits into a `char` will happily produce.
 
-/** A value, whatever kind. */
-private[toml] value(p: *Parser) -> Result[Value, Diagnostic]
+/** A value, whatever kind, and the span of the text it was read from. */
+private[toml] value(p: *Parser) -> Result[Node, Diagnostic]
+    if p.s.peek() == Some(u8('[')) then return array(p)
+    if p.s.peek() == Some(u8('{')) then return inline_table(p)
+
+    val m = p.s.mark()
+    val v = scalar(p)?
+
+    Ok(scalar_node(v, p.s.span_from(m)))
+
+// A value with no other values in it. Each reader stops at the last byte of what it read, so the span
+// around this call is the value's own text.
+private scalar(p: *Parser) -> Result[Value, Diagnostic]
     p.s.peek() match
         None ->
             val span = p.s.here()
@@ -26,10 +37,6 @@ private[toml] value(p: *Parser) -> Result[Value, Diagnostic]
                 if p.s.starts_with("\"\"\"".bytes) then multiline_basic(p) else Ok(Str(basic_string(p)?))
             elif c == u8('\'') then
                 if p.s.starts_with("'''".bytes) then multiline_literal(p) else Ok(Str(literal_string(p)?))
-            elif c == u8('[') then
-                array(p)
-            elif c == u8('{') then
-                inline_table(p)
             elif c == u8('t') then
                 word(p, "true", Bool(true))
             elif c == u8('f') then
@@ -45,7 +52,7 @@ private[toml] value(p: *Parser) -> Result[Value, Diagnostic]
 
                 Err(expected(span, "a value", found_at(p.src, span))
                     .with_note("a value is a string, a number, `true`, `false`, a date, an array or an inline table"))
-end value
+end scalar
 
 // A bare word, which has to be the whole word: `truely` is not `true` followed by anything.
 private word(p: *Parser, w: string, v: Value) -> Result[Value, Diagnostic]
@@ -579,7 +586,7 @@ private trims_line(p: *Parser) -> bool
 /** An array. Newlines and comments are allowed inside one, and so is a comma after the last
  * element.
  */
-private array(p: *Parser) -> Result[Value, Diagnostic]
+private array(p: *Parser) -> Result[Node, Diagnostic]
     val open = p.s.offset
 
     if p.depth >= max_depth then
@@ -588,7 +595,7 @@ private array(p: *Parser) -> Result[Value, Diagnostic]
     p.s.bump()
     p.depth += 1
 
-    var items: Buf[Value] = buf()
+    var items: Buf[Node] = buf()
 
     loop
         skip_trivia(p)?
@@ -608,13 +615,13 @@ private array(p: *Parser) -> Result[Value, Diagnostic]
             .with_label("this array opened here"))
 
     p.depth -= 1
-    Ok(Arr(items))
+    Ok(array_node(items, Span(open, p.s.offset)))
 end array
 
 /** An inline table, which is written on one line and is closed the moment it is: nothing may be
  * added to it later, and `tree.sysl`'s `Inline` claim is what remembers that.
  */
-private inline_table(p: *Parser) -> Result[Value, Diagnostic]
+private inline_table(p: *Parser) -> Result[Node, Diagnostic]
     val open = p.s.offset
 
     if p.depth >= max_depth then
@@ -629,7 +636,7 @@ private inline_table(p: *Parser) -> Result[Value, Diagnostic]
 
     if p.s.accept(u8('}')) then
         p.depth -= 1
-        return Ok(Table(buf()))
+        return Ok(table_node(buf(), Span(open, p.s.offset)))
 
     loop
         blanks(p)
@@ -661,7 +668,7 @@ private inline_table(p: *Parser) -> Result[Value, Diagnostic]
             .with_note("an inline table is written on one line, and has no comma after its last entry"))
 
     p.depth -= 1
-    Ok(Table(harvest(slots)))
+    Ok(table_node(harvest(slots), Span(open, p.s.offset)))
 end inline_table
 
 // A dotted key inside an inline table, which nests as it goes: `{ a.b = 1, a.c = 2 }` is one table
@@ -677,14 +684,17 @@ end inline_table
 private struct Slot
     key: string
 
+    // Where the key was first written, which is also the span of a table a dotted key made.
+    key_span: Span
+
     // `Some` for a value somebody wrote, `None` for a table a dotted key brought into being. The
     // two are exclusive: `inner` is empty for the first and is the answer for the second.
-    written: Option[Value]
+    written: Option[Node]
     inner: Buf[Slot]
 
-private put(p: *Parser, slots: Buf[Slot], parts: Buf[string], i: usize,
-            v: Value, open: usize) -> Result[Buf[Slot], Diagnostic]
-    val name = parts[i]
+private put(p: *Parser, slots: Buf[Slot], parts: Buf[Part], i: usize,
+            v: Node, open: usize) -> Result[Buf[Slot], Diagnostic]
+    val name = parts[i].name
     val last = i == parts.len() - 1
 
     var out: Buf[Slot] = buf()
@@ -704,29 +714,29 @@ private put(p: *Parser, slots: Buf[Slot], parts: Buf[string], i: usize,
                     .with_note("a table written as `{ … }` is closed the moment its brace is"))
                 None ->
                     placed = true
-                    out.push(Slot(name, None, put(p, slot.inner, parts, i + 1, v, open)?))
+                    out.push(Slot(name, slot.key_span, None, put(p, slot.inner, parts, i + 1, v, open)?))
 
     if !placed then
         if last then
-            out.push(Slot(name, Some(v), buf()))
+            out.push(Slot(name, parts[i].span, Some(v), buf()))
         else
             var empty: Buf[Slot] = buf()
 
-            out.push(Slot(name, None, put(p, empty, parts, i + 1, v, open)?))
+            out.push(Slot(name, parts[i].span, None, put(p, empty, parts, i + 1, v, open)?))
 
     Ok(out)
 end put
 
-// The slots as the entries a caller sees, the history dropped now that nothing can be added.
-private harvest(slots: Buf[Slot]) -> Buf[Entry]
-    var out: Buf[Entry] = buf()
+// The slots as the fields a caller sees, the history dropped now that nothing can be added.
+private harvest(slots: Buf[Slot]) -> Buf[Field]
+    var out: Buf[Field] = buf()
 
     for i in 0..<slots.len()
         val slot = slots[i]
 
         slot.written match
-            Some(v) -> out.push(Entry(slot.key, v))
-            None -> out.push(Entry(slot.key, Table(harvest(slot.inner))))
+            Some(v) -> out.push(Field(slot.key, slot.key_span, v))
+            None -> out.push(Field(slot.key, slot.key_span, table_node(harvest(slot.inner), slot.key_span)))
 
     out
 
