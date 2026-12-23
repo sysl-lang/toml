@@ -39,6 +39,13 @@ struct Node
     value: Value
     span: Span
 
+    /** A scalar's text as the document wrote it: a number with its sign, prefix, underscores and
+     * trailing zeros (`+1_000`, `0x1F`, `1.10`), a boolean, and a date or a time in the spelling it
+     * had. A string's is what is inside its quotes, decoded, which is the string in `value`. `None`
+     * for an array and for a table.
+     */
+    text: Option[string]
+
     /** A table's entries, one for each of `value`'s and in the same order. Empty for every other
      * shape.
      */
@@ -85,22 +92,22 @@ struct Field
  * `value` is what `parse` answers. The spans are into `src`, which is what a `Diagnostic` made from
  * one renders against.
  */
-parse_located(src: Source) -> Result[Node, Diagnostic] = read_document(src)
+parse_located(src: Source) -> Result[Node, Diagnostic] = read_document(src, true)
 
-// The three ways a node is made. Each builds `value` out of the parts it is given, which is what keeps
-// `fields` and `items` in step with it.
-private[toml] scalar_node(v: Value, span: Span) -> Node = Node(v, span, buf(), buf())
+// The three ways a node is made, `scalar_node` for a located read alone. Each builds `value` out of the
+// parts it is given, which is what keeps `fields` and `items` in step with it.
+private[toml] scalar_node(v: Value, span: Span, text: string) -> Node = Node(v, span, Some(text), buf(), buf())
 
 private[toml] array_node(items: Buf[Node], span: Span) -> Node
     var values: Buf[Value] = buf()
 
     for i in 0..<items.len() do values.push(items[i].value)
 
-    Node(Arr(values), span, buf(), items)
+    Node(Arr(values), span, None, buf(), items)
 
 private[toml] table_node(fields: Buf[Field], span: Span) -> Node
     var entries: Buf[Entry] = buf()
 
     for i in 0..<fields.len() do entries.push(Entry(fields[i].key, fields[i].node.value))
 
-    Node(Table(entries), span, fields, buf())
+    Node(Table(entries), span, None, fields, buf())

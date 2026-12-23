@@ -15,7 +15,7 @@ parse(src) match
 
 ```
 dependencies {
-  toml { git = "github.com/sysl-lang/toml", version = "0.2.0" }
+  toml { git = "github.com/sysl-lang/toml", version = "0.3.0" }
 }
 ```
 
@@ -79,12 +79,14 @@ error: 'title' must be a string
   |         ^
 ```
 
-It answers a `Node`, which is a `Value` with its `Span` and, for a table or an array, the nodes inside:
+It answers a `Node`, which is a `Value` with its `Span`, a scalar's `text` and, for a table or an array,
+the nodes inside:
 
 ```sysl
 struct Node
     value: Value
     span: Span
+    text: Option[string]
     fields: Buf[Field]
     items: Buf[Node]
 
@@ -111,6 +113,34 @@ but a table, and `items` for anything but an array.
 
 Spans are byte offsets into the `Source`. `Value` and `Entry` carry no positions, because a program also
 builds those itself and such a value was never written anywhere.
+
+## The text a scalar was written as
+
+`version = 1.10` is the float 1.1, and the version is `1.10`. A located node has both:
+
+```sysl
+val version = doc.get("version").unwrap()
+
+version.value.as_float()    // Some(1.1)
+version.text                // Some("1.10")
+```
+
+`text` is the name and type `sysl-lang/yaml` uses, so code over either reads alike.
+
+| what was written | its `text` |
+|---|---|
+| a number: `+1_000`, `0x1F`, `0o755`, `6.02e+23`, `1.10`, `-inf`, `nan` | the same characters: sign, prefix, underscores, a fraction's trailing zeros and a radix form's leading ones |
+| `true`, `false` | `true`, `false` |
+| a date or a time: `1979-05-27 07:32:00.123456789z` | the same characters, with its separator, the case of `T` and `Z`, and every digit of the fraction |
+| a string, of any of the four forms | what is inside the quotes, **decoded**: the string that is in `value` |
+| an array or a table, however it was made | `None` |
+
+For everything but a string the text is exactly what `span` covers. For a string, `span` covers the quotes
+and the escapes as written, so slicing the source is how to get those. The value is unchanged by any of
+this: `1.1` and `1.10` are the same float. Only `parse_located` keeps the text; `Value` has none, for
+the reason it has no span, and `parse` spends no time making it.
+
+An integer outside the signed 64-bit range is refused with a diagnostic, in every base.
 
 ## The dates are `sysl.time`'s, and there are four of them
 

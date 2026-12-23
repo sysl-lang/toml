@@ -22,7 +22,15 @@ private[toml] value(p: *Parser) -> Result[Node, Diagnostic]
     val m = p.s.mark()
     val v = scalar(p)?
 
-    Ok(scalar_node(v, p.s.span_from(m)))
+    if !p.located then return Ok(Node(v, p.s.span_from(m), None, p.no_fields, p.no_items))
+
+    // A string's text is its content, already decoded. Every other scalar's is the bytes just read,
+    // which are ASCII: `scalar` accepted them.
+    val text = v match
+        Str(s) -> s
+        _ -> from_utf8_unchecked(p.s.text_from(m))
+
+    Ok(scalar_node(v, p.s.span_from(m), text))
 
 // A value with no other values in it. Each reader stops at the last byte of what it read, so the span
 // around this call is the value's own text.
@@ -134,7 +142,7 @@ private number(p: *Parser, sign: int) -> Result[Value, Diagnostic]
 
                     return read_digits(&p.s, base) match
                         Err(e) -> Err(error(where(e), e.to_string()))
-                        Ok(v) -> Ok(Int(long(v)))
+                        Ok(v) -> if fits(1, v) then Ok(Int(long(v))) else Err(out_of_range(p, start))
 
                 // A leading zero is a mistake in TOML rather than a radix: `01` is refused, and
                 // `0.5`, `0e2` and a bare `0` are not.
@@ -185,7 +193,12 @@ private number(p: *Parser, sign: int) -> Result[Value, Diagnostic]
     if !real_shaped then
         too_large match
             Some(d) -> return Err(d)
-            None -> return Ok(Int(long(sign) * long(whole)))
+            None ->
+                if !fits(sign, whole) then return Err(out_of_range(p, start))
+
+                // The most negative value has no positive counterpart, so it is reached from one short
+                // of its magnitude.
+                return Ok(Int(if sign < 0 && whole > 0 then -long(whole - 1) - 1 else long(whole)))
 
     val span = p.s.span_from(start)
 
@@ -193,6 +206,19 @@ private number(p: *Parser, sign: int) -> Result[Value, Diagnostic]
         Some(x) -> Ok(Float(if sign < 0 then -x else x))
         None -> Err(error(span, "not a number this machine can hold"))
 end number
+
+// Whether a `long` holds the integer of this sign and magnitude. TOML asks for the whole signed
+// 64-bit range and an error past it, and the two ends differ by one.
+private fits(sign: int, magnitude: ulong) -> bool
+    val largest: ulong = 9223372036854775807
+
+    magnitude <= (if sign < 0 then largest + 1 else largest)
+
+// The diagnostic for an integer whose text, from `start` to the cursor, no `long` holds.
+private out_of_range(p: *Parser, start: usize) -> Diagnostic
+    val span = Span(start, p.s.offset)
+
+    error(span, Overflow(span).to_string())
 
 // A float's text through the library's one converter, with the separators taken out.
 //

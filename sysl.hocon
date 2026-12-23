@@ -8,7 +8,7 @@
 // This is the block a consumer writes to reach it:
 //
 //     dependencies {
-//       toml { git = "github.com/sysl-lang/toml", version = "0.2.0" }
+//       toml { git = "github.com/sysl-lang/toml", version = "0.3.0" }
 //     }
 //
 // The coordinate names the package, `toml`; the module a program imports is `sh.sysl.toml`. Naming
@@ -17,7 +17,7 @@
 
 package {
   name    = "toml"
-  version = "0.2.0"
+  version = "0.3.0"
 
   // The floor is `parsing`'s: 0.15.6 asks for 0.19.0.
   sysl = "0.19.0"

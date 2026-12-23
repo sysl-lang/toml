@@ -40,11 +40,12 @@ const max_depth: usize = 128
  *
  * **What comes back is always a table**, because a TOML document is one -- an empty file included.
  */
-parse(src: Source) -> Result[Value, Diagnostic] = Ok(read_document(src)?.value)
+parse(src: Source) -> Result[Value, Diagnostic] = Ok(read_document(src, false)?.value)
 
 // The one reader behind `parse` and `parse_located`, so that the two cannot disagree about a document.
-private[toml] read_document(src: Source) -> Result[Node, Diagnostic]
-    var p = Parser(src, scan(src), sets(), buf(), buf(), buf(), buf(), 0)
+// Only a located read keeps each scalar's text: `parse` answers values, and would pay for it for nothing.
+private[toml] read_document(src: Source, located: bool) -> Result[Node, Diagnostic]
+    var p = Parser(src, scan(src), sets(), buf(), buf(), buf(), buf(), 0, located, buf(), buf())
 
     // A byte-order mark is not part of the document. It is not part of the grammar either -- TOML
     // says a file is UTF-8 and says nothing about a BOM -- but every editor on Windows writes one,
@@ -74,6 +75,15 @@ private[toml] struct Parser
     counts: Buf[Count]
     here: Buf[Step]
     depth: usize
+
+    // Whether each scalar node is to carry its text, and to have buffers of its own.
+    located: bool
+
+    // The empty buffers every scalar node shares when the read is not a located one. Nothing writes
+    // into a scalar's, and no node leaves `parse`, so one pair serves them all and saves two
+    // allocations a scalar.
+    no_fields: Buf[Field]
+    no_items: Buf[Node]
 
 /** How many elements an array of tables has so far, which is the reader's own count: nothing in the
  * document says `[[fruit]]` is the third one.

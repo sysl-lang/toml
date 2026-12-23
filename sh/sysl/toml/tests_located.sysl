@@ -28,6 +28,9 @@ private struct Doc
     // The source text of a value, and of the key an entry of `table` was written under.
     at(self, where: string) -> string = self.text(self.node(where).span)
 
+    // The scalar text of the node at a path.
+    written(self, where: string) -> string = self.node(where).text.expect(s"a scalar at `$where`")
+
     key(self, table: Node, name: string) -> string = self.text(table.field(name).unwrap().key_span)
 end Doc
 
@@ -65,6 +68,14 @@ private shown(v: Value) -> string = v match
 // inside the source.
 private in_step(d: Doc, n: Node)
     assert(n.span.start <= n.span.end && n.span.end <= d.src.bytes.len)
+
+    // A scalar has a text and nothing else does: a string's is the string, and any other's is what
+    // the span covers.
+    n.value match
+        Arr(_) -> assert(n.text.is_none())
+        Table(_) -> assert(n.text.is_none())
+        Str(str) -> assert_eq(n.text.unwrap(), str)
+        _ -> assert_eq(n.text.unwrap(), d.text(n.span))
 
     val entries = n.value.as_table().unwrap_or(buf())
     val elements = n.value.as_array().unwrap_or(buf())
@@ -291,3 +302,145 @@ absent()
     assert(d.node("b").get("a").is_none())
     assert(a.get("a").is_none() && a.at(0).is_none())
     assert(a.fields.is_empty() && a.items.is_empty())
+
+// Every number TOML can write, each as a document might: the text is that spelling, and the value is
+// what `parse` answers for it.
+private val numbers = ["0", "42", "+99", "-17", "+0", "-0", "1_000", "5_349_221", "1_2_3_4_5",
+    "-9223372036854775808", "9223372036854775807",
+    "0x7FFFFFFFFFFFFFFF", "0o777777777777777777777",
+    "0xDEADBEEF", "0xdeadbeef", "0xdead_beef", "0x00FF", "0o755", "0o01234567", "0b11010110", "0b0000_0001",
+    "1.10", "3.1400", "1.0", "+1.0", "-0.01", "+0.0", "-0.0", "224_617.445_991_228", "9_224.500",
+    "5e+22", "1e06", "1E6", "-2E-2", "6.626e-34", "1.500e3", "1e1_0", "1_0.5_0e+0_1",
+    "inf", "+inf", "-inf", "nan", "+nan", "-nan"]
+
+@test("a number's text is what the document wrote, in every form TOML has")
+number_text()
+    for t in numbers
+        val src = s"k = $t # after\n"
+        val d = located(src)
+
+        assert_eq(d.written("k"), t)
+        assert_eq(shown(d.node("k").value), shown(parse(d.src).unwrap().get("k").unwrap()))
+
+@test("a number's text is its own inside arrays, inline tables, dotted keys and headers")
+number_text_inside()
+    for t in numbers
+        val d = located(s"""
+a = [$t, [ $t,
+  $t , # a comment
+]]
+i = {x=$t, y.z = $t, l = [$t]}
+p.q . r = $t
+
+[h.sub]
+"quoted key" = $t
+
+[[f]]
+n = $t
+""")
+
+        for where in ["a/0", "a/1/0", "a/1/1", "i/x", "i/y/z", "i/l/0", "p/q/r", "h/sub/quoted key", "f/0/n"]
+            assert_eq(d.written(where), t, where)
+
+@test("one value written several ways keeps each spelling")
+number_text_tells_apart()
+    val d = located("a = 1.1\nb = 1.10\nc = 11e-1\nd = 12\ne = 0xC\nf = +1_2\n")
+
+    assert_eq(d.node("a").value.as_float(), d.node("b").value.as_float())
+    assert_eq(d.node("d").value.as_int(), d.node("e").value.as_int())
+
+    for (where, t) in [("a", "1.1"), ("b", "1.10"), ("c", "11e-1"), ("d", "12"), ("e", "0xC"), ("f", "+1_2")]
+        assert_eq(d.written(where), t)
+
+@test("a string's text is what is inside its quotes, decoded")
+string_text()
+    val d = located("a = \"x\\ty \\u00e9\"\nb = 'c:\\d'\nc = \"\"\"\none\n  two \\\n   three\"\"\"\nd = \'\'\'\nraw\\n\'\'\'\ne = \"\"\nf = \'\'\ng = \"1.10\"\nh = \"true\"\n")
+
+    assert_eq(d.written("a"), "x\ty é")
+    assert_eq(d.written("b"), "c:\\d")
+    assert_eq(d.written("c"), "one\n  two three")
+    assert_eq(d.written("d"), "raw\\n")
+    assert_eq(d.written("e"), "")
+    assert_eq(d.written("f"), "")
+    assert_eq(d.written("g"), "1.10")
+    assert(d.node("g").value.is_str(), "a quoted number is a string")
+    assert_eq(d.written("h"), "true")
+
+@test("a boolean's, a date's and a time's text is what the document wrote")
+boolean_and_date_text()
+    val texts = ["true", "false", "1979-05-27", "07:32:00", "00:32:00.500", "00:32:00.123456789",
+        "1979-05-27T07:32:00", "1979-05-27t07:32:00", "1979-05-27 07:32:00.250", "1979-05-27T07:32:00Z",
+        "1979-05-27t07:32:00z", "1979-05-27T07:32:00+00:00", "1979-05-27T07:32:00-00:00",
+        "1979-05-27 00:32:00.10-07:00"]
+
+    for t in texts
+        val d = located(s"k = $t # after\n")
+
+        assert_eq(d.written("k"), t)
+
+        val inner = located(s"a = [$t]\ni = {d.e = $t}\n")
+
+        assert_eq(inner.written("a/0"), t)
+        assert_eq(inner.written("i/d/e"), t)
+
+@test("text is the scalar's alone, past a byte-order mark, through CRLF and at the end of the input")
+text_at_the_edges()
+    val d = located("\u{feff}a = 1.10\r\nb = [\r\n  2.50,\r\n]\r\nc = 0x0A")
+
+    assert_eq(d.written("a"), "1.10")
+    assert_eq(d.written("b/0"), "2.50")
+    assert_eq(d.written("c"), "0x0A")
+
+@test("a table and an array have no text, however they came to be")
+no_text_for_containers()
+    val d = located("x.y = 1\ni = { a.b = 1 }\ne = {}\nl = []\n[h.k]\n[[f]]\n")
+
+    assert(d.root.text.is_none(), "the document")
+
+    for where in ["x", "i", "i/a", "e", "l", "h", "h/k", "f", "f/0"]
+        assert(d.node(where).text.is_none(), where)
+
+@test("the ends of the integer range are read, in every base")
+integer_range()
+    val smallest: long = -9223372036854775807 - 1
+
+    for (t, n) in [("-9223372036854775808", smallest), ("-9_223_372_036_854_775_808", smallest),
+            ("9223372036854775807", 9223372036854775807), ("+9223372036854775807", 9223372036854775807),
+            ("-9223372036854775807", smallest + 1), ("0x7FFFFFFFFFFFFFFF", 9223372036854775807),
+            ("0o777777777777777777777", 9223372036854775807), ("-0", 0), ("+0", 0)]
+        val d = located(s"k = $t")
+
+        assert_eq(d.node("k").value.as_int().unwrap(), n, t)
+        assert_eq(d.written("k"), t)
+
+@test("an integer a long cannot hold is refused, and points at the number")
+integer_out_of_range()
+    val binary = "0b1000000000000000000000000000000000000000000000000000000000000000"
+
+    for t in ["9223372036854775808", "+9223372036854775808", "-9223372036854775809", "18446744073709551615",
+            "18446744073709551616", "-18446744073709551616", "0x8000000000000000", "0xFFFFFFFFFFFFFFFF",
+            "0o1000000000000000000000", binary]
+        val text = s"k = $t\n"
+        val src = source_of("t.toml", text)
+        val d = parse(src).unwrap_err()
+
+        assert(d.span.start >= 4 && d.span.end <= 4 + t.bytes.len, t)
+        assert_eq(parse_located(src).unwrap_err().render(src), d.render(src))
+
+@test("a number past the integer range is still a float's integer part")
+long_integer_part()
+    val d = located("a = 9223372036854775808.0\nb = -18446744073709551616e0\n")
+
+    assert_eq(d.node("a").value.as_float().unwrap(), 9223372036854775808.0)
+    assert_eq(d.node("b").value.as_float().unwrap(), -18446744073709551616.0)
+    assert_eq(d.written("b"), "-18446744073709551616e0")
+
+@test("a located scalar's buffers are its own")
+scalar_buffers_are_not_shared()
+    val d = located("a = 1\nb = 2\n")
+
+    d.node("a").items.push(d.root)
+    d.node("a").fields.push(d.root.fields[0])
+
+    assert(d.node("b").items.is_empty())
+    assert(d.node("b").fields.is_empty())
